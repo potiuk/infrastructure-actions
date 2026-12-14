@@ -1,0 +1,137 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+# Throwaway benchmark for issue 1656: compare `gh run download` (what
+# stash/restore uses) against actions/download-artifact for a ~2GB stash.
+name: Bench stash download
+
+on:
+  push:
+    branches: [bench/stash-download]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  make-stash:
+    runs-on: ubuntu-latest
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - name: Generate ccache-like data (~2GB)
+        shell: python3 {0}
+        run: |
+          import os, random
+          root = os.path.join(os.environ["RUNNER_TEMP"], "stash")
+          # ccache entries are zstd-compressed: mostly incompressible blobs
+          for i in range(1900):
+              d = os.path.join(root, "blobs", f"{i % 16:x}")
+              os.makedirs(d, exist_ok=True)
+              with open(os.path.join(d, f"{i}.bin"), "wb") as f:
+                  f.write(os.urandom(1024 * 1024))
+          # plus many small, compressible files (manifests, stats)
+          words = [f"word{n}" for n in range(500)]
+          for i in range(10000):
+              d = os.path.join(root, "small", f"{i % 64:x}")
+              os.makedirs(d, exist_ok=True)
+              with open(os.path.join(d, f"{i}.txt"), "w") as f:
+                  f.write(" ".join(random.choices(words, k=1500)))
+      - run: du -sh "$RUNNER_TEMP/stash"
+      - name: Upload (same action/settings as stash/save)
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-stash
+          path: ${{ runner.temp }}/stash
+          retention-days: 1
+          compression-level: 6
+
+  bench:
+    needs: make-stash
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        rep: [1, 2, 3]
+        method: [gh-run-download, download-artifact, download-artifact-raw, gh-api-raw, curl-raw]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ARTIFACT_ID: ${{ needs.make-stash.outputs.artifact-id }}
+    steps:
+      - name: Start timer
+        run: |
+          DEST="$RUNNER_TEMP/out"
+          mkdir -p "$DEST"
+          echo "DEST=$DEST" >> "$GITHUB_ENV"
+          echo "T0=$(date +%s.%N)" >> "$GITHUB_ENV"
+
+      - name: gh run download
+        if: matrix.method == 'gh-run-download'
+        run: gh run download "$GITHUB_RUN_ID" --name bench-stash --dir "$DEST" -R "$GITHUB_REPOSITORY"
+
+      - name: actions/download-artifact
+        if: matrix.method == 'download-artifact'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.make-stash.outputs.artifact-id }}
+          path: ${{ runner.temp }}/out
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+
+      - name: actions/download-artifact (skip-decompress)
+        if: matrix.method == 'download-artifact-raw'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.make-stash.outputs.artifact-id }}
+          path: ${{ runner.temp }}/out
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          skip-decompress: 'true'
+
+      - name: gh api raw zip
+        if: matrix.method == 'gh-api-raw'
+        run: gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$DEST/a.zip"
+
+      - name: curl raw zip
+        if: matrix.method == 'curl-raw'
+        run: |
+          url=$(curl -sS -o /dev/null -w '%{redirect_url}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip")
+          curl -sS --fail -o "$DEST/a.zip" "$url"
+
+      - name: Transfer done
+        run: echo "T1=$(date +%s.%N)" >> "$GITHUB_ENV"
+
+      - name: Extract (raw methods only)
+        if: endsWith(matrix.method, '-raw')
+        run: |
+          zip=$(find "$DEST" -name '*.zip' | head -1)
+          ls -l "$zip"
+          mkdir -p "$RUNNER_TEMP/x"
+          unzip -q "$zip" -d "$RUNNER_TEMP/x"
+
+      - name: Report
+        run: |
+          T2=$(date +%s.%N)
+          du -sh "$DEST" "$RUNNER_TEMP/x" 2>/dev/null || true
+          line=$(python3 -c "t0,t1,t2=$T0,$T1,$T2; print(f'BENCH method=${{ matrix.method }} rep=${{ matrix.rep }} transfer={t1-t0:.1f}s extract={t2-t1:.1f}s total={t2-t0:.1f}s')")
+          echo "$line"
+          echo "$line" >> "$GITHUB_STEP_SUMMARY"
