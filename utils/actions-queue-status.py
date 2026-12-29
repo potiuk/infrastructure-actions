@@ -956,7 +956,8 @@ def csv_text(text: str) -> str:
     delimiter in some locales, so a name must not bring its own.
     """
     text = text.replace(";", ",")
-    return f"'{text}" if text.startswith(("=", "+", "-", "@")) else text
+    # Spreadsheets may skip leading blanks and accept the full-width operators.
+    return f"'{text}" if text.lstrip().startswith(tuple("=+-@＝＋－＠")) else text
 
 
 def csv_row(row: dict) -> list:

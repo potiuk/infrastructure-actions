@@ -284,7 +284,7 @@ def test_labels_are_stripped_of_terminal_escapes(status, reporter):
     assert list(row["labels"]) == ["?[2Jubuntu??"]
 
 
-@pytest.mark.parametrize("label", ["=1+1", "+1", "-1", "@SUM(A1)"])
+@pytest.mark.parametrize("label", ["=1+1", "+1", "-1", "@SUM(A1)", " =1+1", "\uff1d1+1"])
 def test_labels_cannot_start_a_csv_formula(status, reporter, tmp_path, label):
     row = sample_row(labels={label: {"queued": 1, "running": 1}})
     totals = {"queued_jobs": 1, "running_jobs": 1, "repos_active": 1}
