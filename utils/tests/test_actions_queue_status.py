@@ -295,3 +295,42 @@ def test_labels_cannot_start_a_csv_formula(status, reporter, tmp_path, label):
     for name, column in (("l.csv", 0), ("r.csv", -1)):
         with open(tmp_path / name, newline="") as handle:
             assert list(status.csv.reader(handle))[1][column].startswith(f"'{label}")
+
+
+@pytest.mark.parametrize("name", ["=1+1", "x;=1+1"])
+def test_workflow_names_and_embedded_separators_are_neutralised(status, reporter, tmp_path, name):
+    """A `;` inside a name would start a new cell where `;` is the CSV delimiter."""
+    row = sample_row(workflows={name: 2}, labels={name: {"queued": 1, "running": 1}})
+    totals = {"queued_jobs": 1, "running_jobs": 1, "repos_active": 1}
+
+    status.write_csv(reporter, tmp_path / "r.csv", [row], totals, by_label=True)
+    status.write_label_csv(reporter, tmp_path / "l.csv", status.group_by_label([row]), totals)
+
+    for file in ("r.csv", "l.csv"):
+        text = (tmp_path / file).read_text()
+        for delimiter in ",;":
+            for cells in status.csv.reader(text.splitlines(), delimiter=delimiter):
+                assert not any(cell.strip().startswith("=1") for cell in cells)
+
+
+def test_workflow_names_are_stripped_of_terminal_escapes(status, reporter):
+    class EscapedName(RestClient):
+        def rest(self, path):
+            if "/jobs" in path:
+                return super().rest(path)
+            return {"workflow_runs": [{"id": 1, "name": "\x1b[2JCI", "status": "in_progress"}]}
+
+    row = status.recount_over_rest(
+        EscapedName([("queued", ["ubuntu-latest"])]), reporter, "apache", sample_row()
+    )
+    assert list(row["workflows"]) == ["?[2JCI"]
+
+    suite = {
+        "status": "QUEUED",
+        "workflowRun": {"workflow": {"name": "\x1b[2JCI"}},
+        "queued": {"totalCount": 1},
+        "running": {"totalCount": 0},
+    }
+    head = {"checkSuites": {"totalCount": 1, "nodes": [suite]}}
+    node = {"nameWithOwner": "apache/spark", "defaultBranchRef": {"target": head}}
+    assert list(status.summarize_repo(node)["workflows"]) == ["?[2JCI"]

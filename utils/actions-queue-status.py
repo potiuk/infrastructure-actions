@@ -78,7 +78,7 @@ from pathlib import Path
 import requests
 from rich.console import Console
 from contextlib import contextmanager
-from typing import Iterator
+from typing import Callable, Iterator
 
 import requests
 from rich.console import Console
@@ -728,7 +728,7 @@ def summarize_repo(repo_node: dict) -> dict:
                 suites_running += 1
             run = suite.get("workflowRun")
             if run and (suite_queued + suite_running):
-                name = run["workflow"]["name"]
+                name = printable(run["workflow"]["name"])
                 workflows[name] = workflows.get(name, 0) + suite_queued + suite_running
     return {
         "repo": repo_node["nameWithOwner"],
@@ -771,7 +771,7 @@ def run_batch(
 
 
 def printable(text: str) -> str:
-    """Replace control characters: a PR author picks its labels, and they reach a terminal."""
+    """Replace control characters: a PR author picks this text, and it reaches a terminal."""
     return "".join(char if char.isprintable() else "?" for char in text)
 
 
@@ -831,7 +831,7 @@ def recount_over_rest(client: GraphQLClient, reporter: Reporter, org: str, row: 
             else:
                 queued += 1
                 counts["queued"] += 1
-            name_of_run = run.get("name") or "?"
+            name_of_run = printable(run.get("name") or "?")
             workflows[name_of_run] = workflows.get(name_of_run, 0) + 1
     reporter.count("repos_recounted")
     reporter.detail(
@@ -949,9 +949,21 @@ def csv_path(base: str, ordering: str) -> str:
     return f"{stem}-{ordering}{dot}{extension}" if dot else f"{base}-{ordering}"
 
 
+def csv_text(text: str) -> str:
+    """Keep one untrusted name from running as a formula in a spreadsheet.
+
+    Applied per name, before joining: `;` separates names within a cell, and is itself the
+    delimiter in some locales, so a name must not bring its own.
+    """
+    text = text.replace(";", ",")
+    return f"'{text}" if text.startswith(("=", "+", "-", "@")) else text
+
+
 def csv_row(row: dict) -> list:
     """Flatten one repo summary into CSV cells."""
-    workflows = "; ".join(f"{name}={count}" for name, count in sorted(row["workflows"].items()))
+    workflows = "; ".join(
+        f"{csv_text(name)}={count}" for name, count in sorted(row["workflows"].items())
+    )
     return [
         row["repo"],
         row["queued_jobs"],
@@ -978,15 +990,10 @@ def pmc_csv_row(row: dict) -> list:
     ]
 
 
-def csv_text(text: str) -> str:
-    """Quote text a spreadsheet would otherwise run as a formula."""
-    return f"'{text}" if text.startswith(("=", "+", "-", "@")) else text
-
-
-def labels_cell(row: dict) -> str:
-    """Flatten a label split into one CSV cell of `label=queued/running` entries."""
+def labels_cell(row: dict, clean: Callable[[str], str] = str) -> str:
+    """Flatten a label split into one cell of `label=queued/running` entries."""
     return "; ".join(
-        f"{label}={counts['queued']}/{counts['running']}"
+        f"{clean(label)}={counts['queued']}/{counts['running']}"
         for label, counts in labels_by_load(row["labels"])
     )
 
@@ -1106,7 +1113,7 @@ def write_csv(
         writer.writerow((PMC_CSV_HEADER if by_pmc else CSV_HEADER) + (["labels"] if by_label else []))
         for row in rows:
             cells = pmc_csv_row(row) if by_pmc else csv_row(row)
-            writer.writerow(cells + ([csv_text(labels_cell(row))] if by_label else []))
+            writer.writerow(cells + ([labels_cell(row, csv_text)] if by_label else []))
         total_row = ["TOTAL", totals["queued_jobs"], totals["running_jobs"]]
         if by_pmc:
             total_row += [
